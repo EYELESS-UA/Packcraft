@@ -10,7 +10,7 @@
 
 Інтерфейс доступний українською та англійською мовами. Програма дозволяє створювати архіви, переглядати їх вміст, видобувати окремі файли або теки, перевіряти цілісність і оновлювати наявні архіви.
 
-![Version](https://img.shields.io/badge/version-0.1.3-blue)
+![Version](https://img.shields.io/badge/version-0.1.5-blue)
 ![Windows](https://img.shields.io/badge/platform-Windows-0078D4)
 ![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange)
 ![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)
