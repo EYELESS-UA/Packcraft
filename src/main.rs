@@ -4,6 +4,7 @@
 mod i18n;
 mod core;
 mod fs;
+mod shell;
 mod ui;
 mod worker;
 
@@ -57,7 +58,16 @@ fn window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
-    let start_path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let start = match shell::parse_args(std::env::args_os().skip(1)) {
+        shell::Cli::Register => std::process::exit(shell::register().is_err() as i32),
+        shell::Cli::Unregister => std::process::exit(shell::unregister().is_err() as i32),
+        // No arguments: plain launch, nothing to coalesce.
+        shell::Cli::Run(None) => None,
+        shell::Cli::Run(a) => match shell::coalesce(a) {
+            Some(a) => Some(a),
+            None => return Ok(()),
+        },
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("PackCraft")
         .with_app_id("PackCraft")
@@ -74,6 +84,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "PackCraft",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::PackCraftApp::new(cc, start_path)))),
+        Box::new(move |cc| Ok(Box::new(ui::PackCraftApp::new(cc, start)))),
     )
 }

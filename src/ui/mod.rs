@@ -77,6 +77,7 @@ enum Cmd {
     InvertSelection,
     ToggleTree,
     Settings,
+    Benchmark,
     About,
 }
 
@@ -90,6 +91,7 @@ enum Dialog {
     Copy(CopyDialog),
     Props(PropertiesDialog),
     Settings(SettingsDialog),
+    Bench(dialogs::BenchDialog),
     About,
 }
 
@@ -226,7 +228,7 @@ fn cleanup_drag_temp() {
 }
 
 impl PackCraftApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, action: Option<crate::shell::StartAction>) -> Self {
         fonts::install(&cc.egui_ctx);
         cc.egui_ctx.global_style_mut(|s| {
             s.interaction.selectable_labels = false;
@@ -264,6 +266,18 @@ impl PackCraftApp {
             egui_ctx: cc.egui_ctx.clone(),
             settings,
         };
+        use crate::shell::StartAction;
+        let (start, pending) = match action {
+            Some(StartAction::Open(p)) => (Some(p), None),
+            Some(a) => {
+                let first = match &a {
+                    StartAction::Add(v) | StartAction::Extract(v, _) => v.first().and_then(|p| p.parent()).map(Path::to_path_buf),
+                    StartAction::Open(_) => None,
+                };
+                (first, Some(a))
+            }
+            None => (None, None),
+        };
         let initial = match start {
             Some(p) if p.is_dir() => Location::Dir(p),
             Some(p) if p.is_file() => Location::Archive { file: p, inner: String::new() },
@@ -271,6 +285,20 @@ impl PackCraftApp {
             None => Location::Dir(app.settings.last_dir.clone().unwrap_or_else(home_dir)),
         };
         app.navigate(initial, false);
+        match pending {
+            Some(StartAction::Add(inputs)) => app.cmd_add(inputs),
+            Some(StartAction::Extract(files, subfolder)) => {
+                let base = files.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_else(home_dir);
+                let mut d = ExtractDialog::new(ExtractSource::Files(files), &base, app.settings.overwrite);
+                d.subfolder = subfolder;
+                if !d.needs_password {
+                    app.start_extract(d);
+                } else {
+                    app.dialog = Some(Dialog::Extract(d));
+                }
+            }
+            _ => {}
+        }
         app
     }
 
@@ -851,6 +879,7 @@ impl PackCraftApp {
                     overwrite: s.overwrite,
                 }));
             }
+            Cmd::Benchmark => self.dialog = Some(Dialog::Bench(dialogs::BenchDialog::new())),
             Cmd::About => self.dialog = Some(Dialog::About),
         }
     }
@@ -1226,6 +1255,7 @@ impl PackCraftApp {
             Dialog::Copy(d) => d.show(ctx),
             Dialog::Props(d) => d.show(ctx),
             Dialog::Settings(d) => d.show(ctx),
+            Dialog::Bench(d) => d.show(ctx),
             Dialog::About => {
                 if dialogs::message(
                     ctx,
@@ -1418,7 +1448,7 @@ impl PackCraftApp {
                     Ok(TaskOutput::Done { message: None })
                 });
             }
-            Dialog::Props(_) | Dialog::About => {}
+            Dialog::Props(_) | Dialog::Bench(_) | Dialog::About => {}
         }
     }
 
@@ -1622,6 +1652,7 @@ impl PackCraftApp {
     fn menu_bar(&mut self, ui: &mut Ui) {
         let cmd = std::cell::Cell::new(None::<Cmd>);
         let lang_pick = std::cell::Cell::new(None::<Lang>);
+        let shell_toggle = std::cell::Cell::new(false);
         egui::MenuBar::new().ui(ui, |ui| {
             let item = |ui: &mut Ui, label: &str, shortcut: &str, c: Cmd, enabled: bool| {
                 if ui
@@ -1676,6 +1707,16 @@ impl PackCraftApp {
             });
             ui.menu_button(tr!("Налаштування", "Settings"), |ui| {
                 item(ui, tr!("Налаштування…", "Settings…"), "Ctrl+,", Cmd::Settings, true);
+                ui.menu_button(tr!("Інструменти", "Tools"), |ui| {
+                    item(ui, tr!("Тестування продуктивності…", "Performance test…"), "", Cmd::Benchmark, true);
+                    if cfg!(windows) {
+                        let on = crate::shell::is_registered();
+                        if ui.checkbox(&mut { on }, tr!("Меню Провідника Windows", "Windows Explorer context menu")).clicked() {
+                            shell_toggle.set(true);
+                            ui.close();
+                        }
+                    }
+                });
                 ui.menu_button(tr!("Мова інтерфейсу", "Language"), |ui| {
                     for l in Lang::ALL {
                         if ui.radio(self.settings.lang == l, l.native_name()).clicked() {
@@ -1689,6 +1730,12 @@ impl PackCraftApp {
                 item(ui, tr!("Про програму", "About"), "", Cmd::About, true);
             });
         });
+        if shell_toggle.get() {
+            let r = if crate::shell::is_registered() { crate::shell::unregister() } else { crate::shell::register() };
+            if let Err(e) = r {
+                self.error(e);
+            }
+        }
         if let Some(l) = lang_pick.get()
             && l != self.settings.lang
         {

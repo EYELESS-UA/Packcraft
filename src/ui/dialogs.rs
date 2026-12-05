@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use egui::{Align, Button, Id, Key, Layout, Modal, RichText, TextEdit, Ui};
 
 use super::format;
+use crate::core::bench;
 use crate::core::hash::FileHash;
 use crate::core::ops::Selection;
 use crate::core::volume::parse_volume_size;
@@ -991,5 +992,174 @@ impl SettingsDialog {
             out = Outcome::Cancel;
         }
         out
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+/// "Performance test": runs `core::bench` on a background thread and shows the results.
+pub struct BenchDialog {
+    threads: u32,
+    size_mb: usize,
+    level: Level,
+    shared: Option<std::sync::Arc<bench::Shared>>,
+}
+
+impl BenchDialog {
+    const SIZES_MB: [usize; 4] = [4, 8, 32, 64];
+
+    pub fn new() -> Self {
+        Self { threads: default_threads(), size_mb: 8, level: Level::Normal, shared: None }
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        let shared = std::sync::Arc::new(bench::Shared::default());
+        let cfg = bench::Config { threads: self.threads, bytes_per_thread: self.size_mb << 20, level: self.level };
+        let (s, ctx) = (shared.clone(), ctx.clone());
+        std::thread::spawn(move || bench::run(cfg, &s, &|| ctx.request_repaint()));
+        self.shared = Some(shared);
+    }
+
+    fn stop(&mut self) {
+        if let Some(s) = &self.shared {
+            s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Outcome {
+        let mut out = Outcome::None;
+        let mut open = true;
+        let running = self.shared.as_ref().is_some_and(|s| !s.state.lock().unwrap().finished);
+        egui::Window::new(tr!("⏱ Тестування продуктивності", "⏱ Performance test"))
+            .id(Id::new("dlg-bench"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(!running, |ui| {
+                    egui::Grid::new("bench-cfg").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                        ui.label(tr!("Кількість потоків:", "Threads:"));
+                        egui::ComboBox::from_id_salt("bench-threads")
+                            .selected_text(self.threads.to_string())
+                            .show_ui(ui, |ui| {
+                                for n in 1..=default_threads().max(1) {
+                                    ui.selectable_value(&mut self.threads, n, n.to_string());
+                                }
+                            });
+                        ui.end_row();
+                        ui.label(tr!("Даних на потік:", "Data per thread:"));
+                        egui::ComboBox::from_id_salt("bench-size")
+                            .selected_text(format!("{} {}", self.size_mb, tr!("МБ", "MB")))
+                            .show_ui(ui, |ui| {
+                                for s in Self::SIZES_MB {
+                                    ui.selectable_value(&mut self.size_mb, s, format!("{s} {}", tr!("МБ", "MB")));
+                                }
+                            });
+                        ui.end_row();
+                        ui.label(tr!("Рівень стиснення:", "Compression level:"));
+                        egui::ComboBox::from_id_salt("bench-level")
+                            .selected_text(self.level.label())
+                            .show_ui(ui, |ui| {
+                                for l in Level::ALL {
+                                    ui.selectable_value(&mut self.level, l, l.label());
+                                }
+                            });
+                        ui.end_row();
+                    });
+                });
+                ui.add_space(8.0);
+
+                let snap = self.shared.as_ref().map(|s| {
+                    let st = s.state.lock().unwrap();
+                    (st.rows.clone(), st.current, st.finished, st.error.clone(), st.elapsed)
+                });
+                if let Some((rows, current, finished, error, elapsed)) = &snap {
+                    egui::Grid::new("bench-rows").num_columns(4).striped(true).spacing([16.0, 4.0]).show(ui, |ui| {
+                        ui.label(RichText::new(tr!("Кодек", "Codec")).strong());
+                        ui.label(RichText::new(tr!("Стиснення", "Compression")).strong());
+                        ui.label(RichText::new(tr!("Розпакування", "Decompression")).strong());
+                        ui.label(RichText::new(tr!("Коеф.", "Ratio")).strong());
+                        ui.end_row();
+                        for r in rows {
+                            ui.label(bench::codec_label(r.codec));
+                            ui.label(format!("{}/{}", format::bytes_human(r.compress_speed as u64), tr!("с", "s")));
+                            ui.label(format!("{}/{}", format::bytes_human(r.decompress_speed as u64), tr!("с", "s")));
+                            ui.label(format!("{:.1}%", r.ratio * 100.0));
+                            ui.end_row();
+                        }
+                    });
+                    if let Some((c, p)) = current {
+                        ui.add_space(6.0);
+                        let what = match p {
+                            bench::Phase::Generate => tr!("Підготовка даних…", "Preparing data…").to_string(),
+                            bench::Phase::Compress => {
+                                format!("{}: {}", bench::codec_label(*c), tr!("стиснення…", "compressing…"))
+                            }
+                            bench::Phase::Decompress => {
+                                format!("{}: {}", bench::codec_label(*c), tr!("розпакування…", "decompressing…"))
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(what);
+                        });
+                    } else if *finished {
+                        ui.add_space(6.0);
+                        if let Some(e) = error {
+                            ui.colored_label(ui.visuals().error_fg_color, e);
+                        } else if rows.len() == bench::CODECS.len() {
+                            if let Some(r) = rows.iter().find_map(|r| r.rating) {
+                                let g = |v: f64| format!("{:.3} GIPS", v / 1e9);
+                                egui::Grid::new("bench-rating").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+                                    ui.label(tr!("Рейтинг стиснення (LZMA):", "Compression rating (LZMA):"));
+                                    ui.label(g(r.compress));
+                                    ui.end_row();
+                                    ui.label(tr!("Рейтинг розпакування (LZMA):", "Decompression rating (LZMA):"));
+                                    ui.label(g(r.decompress));
+                                    ui.end_row();
+                                    ui.label(RichText::new(tr!("Загальний рейтинг:", "Total rating:")).strong());
+                                    ui.label(RichText::new(g(r.total())).strong());
+                                    ui.end_row();
+                                });
+                            }
+                            ui.label(trf!("Час: {} с", "Time: {} s", elapsed.as_secs()));
+                        } else {
+                            ui.label(tr!("Перервано.", "Cancelled."));
+                        }
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(Button::new(tr!("Закрити", "Close")).min_size([90.0, 26.0].into())).clicked() {
+                            out = Outcome::Cancel;
+                        }
+                        if running {
+                            if ui.add(Button::new(tr!("Зупинити", "Stop")).min_size([90.0, 26.0].into())).clicked() {
+                                self.stop();
+                            }
+                        } else if ui
+                            .add(Button::new(RichText::new(tr!("Запустити", "Start")).strong()).min_size([90.0, 26.0].into()))
+                            .clicked()
+                        {
+                            self.start(ctx);
+                        }
+                    });
+                });
+            });
+        if !open {
+            out = Outcome::Cancel;
+        }
+        out
+    }
+}
+
+impl Drop for BenchDialog {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

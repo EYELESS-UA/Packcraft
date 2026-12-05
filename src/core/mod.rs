@@ -1,5 +1,6 @@
 //! Archive engine: format abstraction, metadata, streaming compression / extraction.
 
+pub mod bench;
 pub mod error;
 pub mod hash;
 pub mod names;
