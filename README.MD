@@ -1,21 +1,25 @@
 <p align="center">
-  <a href="">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="src/assets/playstore.png">
-      <img alt="PackCraft" src="src/assets/playstore.png" width="200">
-    </picture>
-  </a>
+  <img alt="PackCraft" src="src/assets/playstore.png" width="160">
 </p>
 
-[English](README.MD) | [Українська](README.uk.MD)
+<h1 align="center">PackCraft</h1>
+
+<p align="center"><a href="README.MD">English</a> | <a href="README.uk.MD">Українська</a></p>
 
 **PackCraft** is a fast desktop archiver for Windows with a modern interface and Rust-based compression libraries.
 
 The interface is available in Ukrainian and English. The application can create archives, browse their contents, extract selected files or folders, test integrity, and update existing archives.
 
+![Version](https://img.shields.io/badge/version-0.1.3-blue)
 ![Windows](https://img.shields.io/badge/platform-Windows-0078D4)
 ![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange)
-![License](https://img.shields.io/badge/license-TBD-lightgrey)
+![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)
+
+## Screenshot
+
+<p align="center">
+  <img alt="PackCraft main window" src="docs/screenshots/main.png" width="900">
+</p>
 
 ## Features
 
@@ -230,7 +234,12 @@ cargo clippy --all-targets -- -D warnings
 
 ## License
 
-A license has not yet been added to the repository. Do not assume open-source rights until a license file is present.
+PackCraft is dual-licensed under either of:
+
+- [MIT license](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option.
 
 ## Project
 

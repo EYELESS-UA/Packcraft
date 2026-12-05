@@ -2,6 +2,7 @@
 name = "packcraft"
 version = "0.1.3"
 edition = "2024"
+license = "MIT OR Apache-2.0"
 description = "PackCraft — desktop archiver (7z / zip / tar / gz / bz2 / xz / zst) with egui GUI"
 
 [dependencies]

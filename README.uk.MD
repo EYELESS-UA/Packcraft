@@ -1,21 +1,25 @@
 <p align="center">
-  <a href="">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="src/assets/playstore.png">
-      <img alt="PackCraft" src="src/assets/playstore.png" width="200">
-    </picture>
-  </a>
+  <img alt="PackCraft" src="src/assets/playstore.png" width="160">
 </p>
 
-[English](README.MD) | [Українська](README.uk.MD)
+<h1 align="center">PackCraft</h1>
+
+<p align="center"><a href="README.MD">English</a> | <a href="README.uk.MD">Українська</a></p>
 
 **PackCraft** — швидкий настільний архіватор для Windows з сучасним інтерфейсом і підтримкою стиснення на основі Rust-бібліотек.
 
 Інтерфейс доступний українською та англійською мовами. Програма дозволяє створювати архіви, переглядати їх вміст, видобувати окремі файли або теки, перевіряти цілісність і оновлювати наявні архіви.
 
+![Version](https://img.shields.io/badge/version-0.1.3-blue)
 ![Windows](https://img.shields.io/badge/platform-Windows-0078D4)
 ![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange)
-![License](https://img.shields.io/badge/license-TBD-lightgrey)
+![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)
+
+## Скріншот
+
+<p align="center">
+  <img alt="Головне вікно PackCraft" src="docs/screenshots/main.png" width="900">
+</p>
 
 ## Можливості
 
@@ -36,7 +40,7 @@
 - Перегляд файлів і перетягування елементів з архіву в інші програми.
 - Призупинення, відновлення та скасування фонових операцій.
 - Вбудовані гарячі клавіші та контекстне меню.
-- Темна й світла тема інтертерфейсу.
+- Темна й світла тема інтерфейсу.
 
 ## Формати
 
@@ -241,7 +245,10 @@ cargo clippy --all-targets -- -D warnings
 
 ## Ліцензія
 
-Файл ліцензії ще не додано до репозиторію. До його створення права використання проєкту не слід трактувати як відкриту ліцензію.
+PackCraft поширюється за подвійною ліцензією — на ваш вибір:
+
+- [Ліцензія MIT](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
 
 ## Авторство
 
