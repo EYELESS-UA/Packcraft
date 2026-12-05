@@ -17,8 +17,8 @@
 #   copy tools\dlltool-shim\target\release\ld.exe tools\ld\
 [target.x86_64-pc-windows-gnu]
 rustflags = [
-    "-Cdlltool=C:/Users/Lorens/Documents/GitHub/Arxiv/tools/bin/dlltool.exe",
-    "-Clink-arg=-BC:/Users/Lorens/Documents/GitHub/Arxiv/tools/ld",
+    "-Cdlltool=C:/Users/Lorens/Documents/GitHub/packcraft/tools/bin/dlltool.exe",
+    "-Clink-arg=-BC:/Users/Lorens/Documents/GitHub/packcraft/tools/ld",
 ]
 
 [env]

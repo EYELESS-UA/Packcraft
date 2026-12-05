@@ -9,10 +9,10 @@ use std::time::SystemTime;
 
 use super::error::{ArchiveError, Result};
 use super::names::{archive_name_for, auto_rename, entry_file_name, entry_join, safe_relative_path};
-use super::volume::VolumeWriter;
+use super::volume::{VolumeWriter, temp_name};
 use super::{
-    ArchiveFormat, DiskFile, EntryInfo, EntryMeta, Level, OpenedArchive, Visit, WriteOptions,
-    handler_for,
+    ArchiveFormat, DiskFile, EntryInfo, EntryMeta, Level, OpenedArchive, ReadOptions, Visit, WriteOptions,
+    handler_for, open_archive,
 };
 use crate::worker::{OverwriteMode, Question, TaskCtx};
 
@@ -114,7 +114,7 @@ pub fn extract(req: &ExtractRequest, ctx: &TaskCtx) -> Result<ExtractStats> {
         .entries
         .iter()
         .filter(|e| !e.is_dir && is_selected(&e.path))
-        .fold((0u64, 0u64), |(s, c), e| (s + e.size, c + 1));
+        .fold((0u64, 0u64), |(s, c), e| (s.saturating_add(e.size), c + 1));
     ctx.progress.total.store(total, Ordering::Relaxed);
     ctx.progress.files_total.store(count, Ordering::Relaxed);
     ctx.progress.set_phase(tr!("Видобування", "Extracting"));
@@ -202,16 +202,27 @@ pub fn extract(req: &ExtractRequest, ctx: &TaskCtx) -> Result<ExtractStats> {
     Ok(stats)
 }
 
+/// Write one entry. The data goes to a temporary file next to `target` that is renamed into
+/// place only when complete, so an error or a cancellation never leaves a half-written file
+/// under the final name and never destroys the file that was about to be replaced.
 fn write_entry_file(target: &Path, data: &mut dyn io::Read, ctx: &TaskCtx, name: &str) -> Result<u64> {
-    let file = File::create(target)
-        .map_err(|e| ArchiveError::io(trf!("Не вдалося створити {}", "Cannot create {}", target.display()), e))?;
+    let cannot_create = |e| ArchiveError::io(trf!("Не вдалося створити {}", "Cannot create {}", target.display()), e);
+    let tmp = temp_name(target);
+    let file = File::create(&tmp).map_err(cannot_create)?;
     let mut w = BufWriter::with_capacity(1 << 20, file);
     let res = io::copy(&mut ctx.reader(data), &mut w).and_then(|n| w.flush().map(|_| n));
     match res {
-        Ok(n) => Ok(n),
+        Ok(n) => {
+            drop(w);
+            fs::rename(&tmp, target).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                cannot_create(e)
+            })?;
+            Ok(n)
+        }
         Err(e) => {
             drop(w);
-            let _ = fs::remove_file(target);
+            let _ = fs::remove_file(&tmp);
             if e.to_string().to_lowercase().contains("password") {
                 return Err(ArchiveError::WrongPassword);
             }
@@ -235,7 +246,7 @@ pub fn test(archive: &OpenedArchive, selection: Option<&Selection>, ctx: &TaskCt
         .entries
         .iter()
         .filter(|e| !e.is_dir && is_selected(&e.path))
-        .fold((0u64, 0u64), |(s, c), e| (s + e.size, c + 1));
+        .fold((0u64, 0u64), |(s, c), e| (s.saturating_add(e.size), c + 1));
     ctx.progress.total.store(total, Ordering::Relaxed);
     ctx.progress.files_total.store(count, Ordering::Relaxed);
     ctx.progress.set_phase(tr!("Тестування", "Testing"));
@@ -306,11 +317,13 @@ impl Write for CrcSink<'_> {
 pub struct DiskItems {
     pub dirs: Vec<(String, EntryMeta)>,
     pub files: Vec<DiskFile>,
+    /// Entries that could not be read and therefore are NOT part of the archive.
+    pub skipped: Vec<(PathBuf, io::Error)>,
 }
 
 impl DiskItems {
     pub fn total_size(&self) -> u64 {
-        self.files.iter().map(|f| f.meta.size).sum()
+        self.files.iter().fold(0u64, |s, f| s.saturating_add(f.meta.size))
     }
 
     pub fn names(&self) -> HashSet<String> {
@@ -365,12 +378,24 @@ pub fn collect_disk_items(inputs: &[PathBuf], base: &str, exclude: &[PathBuf], c
                     .push((entry_join(base, &archive_name_for(&dir, &parent)), meta_from_fs(&dmeta)));
                 let rd = fs::read_dir(&dir)
                     .map_err(|e| ArchiveError::io(trf!("Не вдалося відкрити {}", "Cannot open {}", dir.display()), e))?;
-                let mut children: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+                let mut children = Vec::new();
+                for e in rd {
+                    match e {
+                        Ok(e) => children.push(e),
+                        Err(err) => items.skipped.push((dir.clone(), err)),
+                    }
+                }
                 children.sort_by_key(|e| e.file_name());
                 let mut subdirs = Vec::new();
                 for child in children {
                     let path = child.path();
-                    let Ok(m) = fs::metadata(&path) else { continue };
+                    let m = match fs::metadata(&path) {
+                        Ok(m) => m,
+                        Err(err) => {
+                            items.skipped.push((path, err));
+                            continue;
+                        }
+                    };
                     if m.is_dir() {
                         subdirs.push(path);
                     } else if !excluded(&path) {
@@ -433,12 +458,13 @@ pub fn write_archive(
     let handler = handler_for(opts.format)?;
     let old_total: u64 = old
         .as_ref()
-        .map(|(a, _)| a.info.entries.iter().map(|e| e.size).sum())
+        // Sizes come from the archive header and may be arbitrary: never overflow.
+        .map(|(a, _)| a.info.entries.iter().fold(0u64, |s, e| s.saturating_add(e.size)))
         .unwrap_or(0);
     let old_count = old.as_ref().map(|(a, _)| a.info.entries.len() as u64).unwrap_or(0);
     ctx.progress
         .total
-        .store(old_total + new_items.total_size(), Ordering::Relaxed);
+        .store(old_total.saturating_add(new_items.total_size()), Ordering::Relaxed);
     ctx.progress
         .files_total
         .store(old_count + new_items.files.len() as u64, Ordering::Relaxed);
@@ -502,8 +528,119 @@ pub struct CreateRequest {
     pub delete_sources: bool,
 }
 
+/// Result of [`create`]: the written files plus anything the user must be told about.
+#[derive(Debug, Default)]
+pub struct CreateOutcome {
+    pub paths: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+const MAX_LISTED_SKIPPED: usize = 10;
+
+fn describe_skipped(skipped: &[(PathBuf, io::Error)]) -> String {
+    let mut s = skipped
+        .iter()
+        .take(MAX_LISTED_SKIPPED)
+        .map(|(p, e)| format!("  {}: {e}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if skipped.len() > MAX_LISTED_SKIPPED {
+        s.push_str(&trf!(
+            "\n  … та ще {}",
+            "\n  … and {} more",
+            skipped.len() - MAX_LISTED_SKIPPED
+        ));
+    }
+    s
+}
+
+/// Is the archive (or its parent folder) located inside one of the inputs?
+/// Deleting such an input would delete the archive itself.
+fn dest_inside_inputs(dest: &Path, inputs: &[PathBuf]) -> bool {
+    let dest_abs = match (dest.parent(), dest.file_name()) {
+        (Some(parent), Some(name)) => fs::canonicalize(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| dest.to_path_buf()),
+        _ => dest.to_path_buf(),
+    };
+    inputs.iter().any(|i| match fs::canonicalize(i) {
+        Ok(i) => dest_abs.starts_with(&i),
+        // Cannot tell: assume the worst.
+        Err(_) => true,
+    })
+}
+
+/// Re-read the freshly written archive and make sure it holds every collected file intact.
+/// `Ok(Err(reason))` means the archive cannot be trusted.
+fn verify_written(
+    req: &CreateRequest,
+    paths: &[PathBuf],
+    items: &DiskItems,
+    ctx: &TaskCtx,
+) -> Result<std::result::Result<(), String>> {
+    ctx.progress.set_phase(tr!("Перевірка архіву", "Verifying archive"));
+    ctx.progress.done.store(0, Ordering::Relaxed);
+    ctx.progress.files_done.store(0, Ordering::Relaxed);
+    let Some(first) = paths.first() else {
+        return Ok(Err(tr!("архів не було створено", "the archive was not written").into()));
+    };
+    let read = ReadOptions {
+        password: req.write.password.clone(),
+        ..Default::default()
+    };
+    let opened = match open_archive(first, read) {
+        Ok(o) => o,
+        Err(ArchiveError::Cancelled) => return Err(ArchiveError::Cancelled),
+        Err(e) => return Ok(Err(e.to_string())),
+    };
+    // Single-stream formats (.gz, .xz, ...) name their only entry differently; test them whole.
+    let selection = req
+        .write
+        .format
+        .is_multi_file()
+        .then(|| Selection::new(items.files.iter().map(|f| f.name.clone())));
+    let report = match test(&opened, selection.as_ref(), ctx) {
+        Ok(r) => r,
+        Err(ArchiveError::Cancelled) => return Err(ArchiveError::Cancelled),
+        Err(e) => return Ok(Err(e.to_string())),
+    };
+    if !report.errors.is_empty() {
+        return Ok(Err(report.errors.into_iter().take(3).collect::<Vec<_>>().join("; ")));
+    }
+    if report.files != items.files.len() as u64 || report.bytes != items.total_size() {
+        return Ok(Err(trf!(
+            "вміст архіву не збігається з джерелом (файлів: {} з {}, байтів: {} з {})",
+            "archive contents do not match the source (files: {} of {}, bytes: {} of {})",
+            report.files,
+            items.files.len(),
+            report.bytes,
+            items.total_size()
+        )));
+    }
+    Ok(Ok(()))
+}
+
+/// Move the inputs to the Recycle Bin (never a permanent delete).
+fn trash_sources(inputs: &[PathBuf], ctx: &TaskCtx) -> Result<()> {
+    ctx.progress.set_phase(tr!("Видалення вихідних файлів", "Deleting source files"));
+    ctx.checkpoint()?;
+    trash::delete_all(inputs).map_err(|e| {
+        ArchiveError::other(trf!("Не вдалося перемістити до кошика: {e}", "Cannot move to Recycle Bin: {e}"))
+    })
+}
+
 /// Create a new archive or add files to an existing one.
-pub fn create(req: &CreateRequest, ctx: &TaskCtx) -> Result<Vec<PathBuf>> {
+///
+/// With `delete_sources`, the inputs are moved to the Recycle Bin only when nothing was
+/// skipped while scanning and the written archive passed a read-back verification.
+/// Otherwise they are kept and the reason is reported in [`CreateOutcome::warnings`].
+pub fn create(req: &CreateRequest, ctx: &TaskCtx) -> Result<CreateOutcome> {
+    if req.delete_sources && dest_inside_inputs(&req.dest, &req.inputs) {
+        return Err(ArchiveError::other(tr!(
+            "Архів розташований всередині файлів, які треба видалити. Оберіть іншу папку або вимкніть видалення після архівації.",
+            "The archive is located inside the files to be deleted. Choose another folder or turn off deleting after archiving."
+        )));
+    }
     let exclude = vec![req.dest.clone()];
     let items = collect_disk_items(&req.inputs, &req.base_in_archive, &exclude, ctx)?;
     if items.files.is_empty() && items.dirs.is_empty() {
@@ -530,18 +667,38 @@ pub fn create(req: &CreateRequest, ctx: &TaskCtx) -> Result<Vec<PathBuf>> {
         }
         None => write_archive(&req.dest, &req.write, req.split, None, &items, ctx)?,
     };
+    let mut warnings = Vec::new();
+    if !items.skipped.is_empty() {
+        warnings.push(trf!(
+            "Не вдалося прочитати {} елемент(ів); їх НЕ додано до архіву:\n{}",
+            "Could not read {} item(s); they were NOT added to the archive:\n{}",
+            items.skipped.len(),
+            describe_skipped(&items.skipped)
+        ));
+    }
     if req.delete_sources {
-        ctx.progress.set_phase(tr!("Видалення вихідних файлів", "Deleting source files"));
-        for input in &req.inputs {
-            let r = if input.is_dir() {
-                fs::remove_dir_all(input)
-            } else {
-                fs::remove_file(input)
-            };
-            r.map_err(|e| ArchiveError::io(trf!("Не вдалося видалити {}", "Cannot delete {}", input.display()), e))?;
+        let kept = |why: String| trf!("Вихідні файли збережено: {}", "Source files were kept: {}", why);
+        if !items.skipped.is_empty() {
+            warnings.push(kept(tr!(
+                "частину файлів не вдалося прочитати, тож їх видалення призвело б до втрати даних.",
+                "some files could not be read, so deleting them would lose data."
+            ).into()));
+        } else {
+            match verify_written(req, &paths, &items, ctx)? {
+                Err(reason) => warnings.push(kept(trf!(
+                    "перевірка архіву не пройдена ({}).",
+                    "archive verification failed ({}).",
+                    reason
+                ))),
+                Ok(()) => {
+                    if let Err(e) = trash_sources(&req.inputs, ctx) {
+                        warnings.push(kept(e.to_string()));
+                    }
+                }
+            }
         }
     }
-    Ok(paths)
+    Ok(CreateOutcome { paths, warnings })
 }
 
 fn ensure_rewritable(old: &OpenedArchive) -> Result<()> {
@@ -623,6 +780,10 @@ pub fn extract_to_temp(archive: &OpenedArchive, entry_path: &str, ctx: &TaskCtx)
 }
 
 #[cfg(test)]
+#[path = "ops_tests.rs"]
+mod ops_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::{Method, ReadOptions, open_archive};
@@ -660,7 +821,7 @@ mod tests {
             update: None,
             delete_sources: false,
         };
-        let paths = create(&req, &ctx).expect("create");
+        let paths = create(&req, &ctx).expect("create").paths;
         let read = ReadOptions {
             password: password.map(str::to_owned),
             ..Default::default()
@@ -737,6 +898,81 @@ mod tests {
         ] {
             roundtrip(f, f.methods()[0], None, None);
         }
+    }
+
+    fn request(dest: PathBuf, inputs: Vec<PathBuf>, delete_sources: bool) -> CreateRequest {
+        CreateRequest {
+            dest,
+            write: WriteOptions::defaults_for(ArchiveFormat::Zip),
+            split: None,
+            inputs,
+            base_in_archive: String::new(),
+            update: None,
+            delete_sources,
+        }
+    }
+
+    #[test]
+    fn refuses_to_delete_sources_containing_the_archive() {
+        let ctx = TaskCtx::detached();
+        let tmp = std::env::temp_dir().join(format!("packcraft-test-inside-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        sample_tree(&tmp);
+        let src = tmp.join("Папка");
+        let req = request(src.join("out.zip"), vec![src.clone()], true);
+        assert!(create(&req, &ctx).is_err());
+        assert!(src.join("текст.txt").exists());
+        assert!(!src.join("out.zip").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verification_accepts_good_archive_and_rejects_mismatch() {
+        let ctx = TaskCtx::detached();
+        let tmp = std::env::temp_dir().join(format!("packcraft-test-verify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        sample_tree(&tmp.join("src"));
+        let req = request(tmp.join("out.zip"), vec![tmp.join("src/Папка")], false);
+        let out = create(&req, &ctx).expect("create");
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let mut items = collect_disk_items(&req.inputs, "", &[], &ctx).expect("collect");
+        assert!(items.skipped.is_empty());
+        assert_eq!(verify_written(&req, &out.paths, &items, &ctx).expect("verify"), Ok(()));
+        // The source changed after it was scanned: the archive no longer matches it.
+        items.files[0].meta.size += 1;
+        assert!(verify_written(&req, &out.paths, &items, &ctx).expect("verify").is_err());
+        // A damaged archive must not pass either.
+        let mut bytes = fs::read(&out.paths[0]).expect("read");
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        fs::write(&out.paths[0], bytes).expect("write");
+        items.files[0].meta.size -= 1;
+        assert!(verify_written(&req, &out.paths, &items, &ctx).expect("verify").is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unreadable_entries_are_reported_not_ignored() {
+        // A dangling symlink cannot be read; it must show up in `skipped`.
+        let ctx = TaskCtx::detached();
+        let tmp = std::env::temp_dir().join(format!("packcraft-test-skip-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        sample_tree(&tmp);
+        let link = tmp.join("Папка/dangling");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(tmp.join("missing"), &link).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(tmp.join("missing"), &link).is_ok();
+        if made {
+            let items = collect_disk_items(&[tmp.join("Папка")], "", &[], &ctx).expect("collect");
+            assert_eq!(items.skipped.len(), 1);
+            assert_eq!(items.skipped[0].0, link);
+            let req = request(tmp.join("out.zip"), vec![tmp.join("Папка")], true);
+            let out = create(&req, &ctx).expect("create");
+            assert!(!out.warnings.is_empty());
+            assert!(tmp.join("Папка/текст.txt").exists(), "sources must be kept");
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

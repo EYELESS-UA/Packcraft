@@ -1450,8 +1450,8 @@ impl PackCraftApp {
                 delete_sources: false,
             };
             self.spawn(TaskKind::Create, title, OnDone::ReloadArchive, move |ctx| {
-                ops::create(&req, ctx)?;
-                Ok(TaskOutput::Done { message: None })
+                let out = ops::create(&req, ctx)?;
+                Ok(TaskOutput::Done { message: warnings_message(&out) })
             });
             return;
         }
@@ -1497,8 +1497,8 @@ impl PackCraftApp {
                 update,
                 delete_sources,
             };
-            ops::create(&req, ctx)?;
-            Ok(TaskOutput::Done { message: None })
+            let out = ops::create(&req, ctx)?;
+            Ok(TaskOutput::Done { message: warnings_message(&out) })
         });
     }
 
@@ -2192,6 +2192,10 @@ impl PackCraftApp {
             Color32::WHITE,
         );
     }
+}
+
+fn warnings_message(out: &ops::CreateOutcome) -> Option<String> {
+    (!out.warnings.is_empty()).then(|| out.warnings.join("\n\n"))
 }
 
 fn test_report_text(name: &str, r: &ops::TestReport) -> String {

@@ -123,8 +123,23 @@ pub fn normalize_entry_path(name: &str) -> String {
         .join("/")
 }
 
+/// Is this path component a legacy Windows device name (`CON`, `NUL.txt`, `COM1`, ...)?
+/// Windows treats these as devices regardless of extension or directory.
+fn is_reserved_device_name(comp: &str) -> bool {
+    let stem = comp.split('.').next().unwrap_or(comp).trim_end_matches(' ');
+    let up = stem.to_ascii_uppercase();
+    if matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+        return true;
+    }
+    match up.strip_prefix("COM").or_else(|| up.strip_prefix("LPT")) {
+        Some(n) => matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"),
+        None => false,
+    }
+}
+
 /// Turn an in-archive path into a safe relative filesystem path:
-/// drops `..`, drive prefixes and replaces characters that are invalid on Windows.
+/// drops `..`, drive prefixes, replaces characters that are invalid on Windows and
+/// prefixes reserved device names with `_`.
 pub fn safe_relative_path(name: &str) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for comp in name.split(['/', '\\']) {
@@ -143,7 +158,11 @@ pub fn safe_relative_path(name: &str) -> Option<PathBuf> {
         if cleaned.is_empty() {
             continue;
         }
-        out.push(cleaned);
+        if is_reserved_device_name(cleaned) {
+            out.push(format!("_{cleaned}"));
+        } else {
+            out.push(cleaned);
+        }
     }
     if out.as_os_str().is_empty() {
         None
@@ -240,6 +259,35 @@ mod tests {
         );
         assert_eq!(safe_relative_path("C:/a?b"), Some(PathBuf::from("C_").join("a_b")));
         assert_eq!(safe_relative_path("/"), None);
+    }
+
+    #[test]
+    fn neutralises_windows_device_names() {
+        // Opening `CON`, `NUL`, `COM1`... for writing talks to a device, not to a file:
+        // the data would silently vanish (or block), so such components get a prefix.
+        for (input, expected) in [
+            ("CON", "_CON"),
+            ("con", "_con"),
+            ("nul.txt", "_nul.txt"),
+            ("Aux.tar.gz", "_Aux.tar.gz"),
+            ("COM1", "_COM1"),
+            ("lpt9.log", "_lpt9.log"),
+            ("COM\u{b9}", "_COM\u{b9}"),
+            ("CONIN$", "_CONIN$"),
+            ("CONOUT$", "_CONOUT$"),
+            ("con. ", "_con"),
+            ("PRN ", "_PRN"),
+        ] {
+            assert_eq!(safe_relative_path(input), Some(PathBuf::from(expected)), "{input:?}");
+        }
+        assert_eq!(
+            safe_relative_path("dir/CON/file.txt"),
+            Some(PathBuf::from("dir").join("_CON").join("file.txt"))
+        );
+        // Look-alikes that are ordinary names stay untouched.
+        for ok in ["CONSOLE", "COM0", "COM10", "LPT", "nullable.txt", "xCON", "AU", "console.log"] {
+            assert_eq!(safe_relative_path(ok), Some(PathBuf::from(ok)), "{ok:?}");
+        }
     }
 
     #[test]

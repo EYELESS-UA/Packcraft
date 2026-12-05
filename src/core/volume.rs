@@ -38,7 +38,8 @@ fn volume_name(base: &Path, index: usize) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn temp_name(path: &Path) -> PathBuf {
+/// Name of the temporary file a final file is written to before being renamed into place.
+pub(super) fn temp_name(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(".packcraft-tmp");
     PathBuf::from(s)
